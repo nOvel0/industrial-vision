@@ -21,6 +21,7 @@ from src.zones.geometry import point_in_polygon, polygon_to_pixels
 from src.tracking.tracker import Tracker
 from src.events.event_engine import ZoneEventEngine
 from src.ppe.analyzer import check_ppe
+from src.ppe.state import PPEState, status_text
 from src.events.ppe_events import PPEEventEngine
 from src.events.fire_smoke_events import FireSmokeEventEngine
 from src.events.engine import EventEngine
@@ -130,6 +131,7 @@ def run_pipeline(
         m=int(ppe_config["confirmation_m"]),
         cooldown_sec=float(event_config["cooldown_sec"]),
     )
+    ppe_state = PPEState()
 
     fire_config = config["fire_smoke"]
     fire_polygon = fire_config.get("polygon")
@@ -268,6 +270,7 @@ def run_pipeline(
 
                         zone_events.reset()
                         ppe_events.reset()
+                        ppe_state.reset()
                         fire_events.reset()
 
                         api.state["thresholds"] = payload
@@ -321,6 +324,7 @@ def run_pipeline(
                         tracker.reset()
                         zone_events.reset()
                         ppe_events.reset()
+                        ppe_state.reset()
                         fire_events.reset()
                         spill_history.clear()
                         last_spill_event = None
@@ -396,6 +400,8 @@ def run_pipeline(
 
             # На пропущенных кадрах показываем последние результаты
             if frames_until_inference == 0 or (height, width) != last_frame_size:
+                if (height, width) != last_frame_size:
+                    ppe_state.reset()
                 frames_until_inference = inference_interval - 1
                 last_frame_size = (height, width)
                 evidence_frame = frame.copy()
@@ -471,6 +477,7 @@ def run_pipeline(
                             item.x2 += x1
                             item.y1 += y1
                             item.y2 += y1
+                            item.track_id = person.track_id
 
                         equipment.extend(items)
                 except Exception:
@@ -529,6 +536,7 @@ def run_pipeline(
                     min_person_height=min_person_height,
                     frame_height=height,
                 )
+                ppe_results = ppe_state.update(ppe_results, detections, width, height)
 
                 polygon_px = polygon_to_pixels(
                     zone_polygon,
@@ -581,21 +589,16 @@ def run_pipeline(
             )
 
             draw_detections(frame, detections)
-            draw_detections(frame, equipment)
+            draw_detections(frame, [
+                item for result in ppe_results
+                for item in (result["helmet"], result["vest"]) if item is not None
+            ])
             draw_detections(frame, fire_detections)
             for result in ppe_results:
                 person = result["person"]
 
-                helmet_text = (
-                    "found" if result["has_helmet"] else "not found"
-                )
-
-                if result["has_vest"] is None:
-                    vest_text = "unknown"
-                else:
-                    vest_text = (
-                        "found" if result["has_vest"] else "not found"
-                    )
+                helmet_text = status_text(result["display_helmet"])
+                vest_text = status_text(result["display_vest"])
 
                 cv2.putText(
                     frame,

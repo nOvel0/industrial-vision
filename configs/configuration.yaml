@@ -5,7 +5,7 @@ camera:
 
 models:
   detector_path: models/yolo26n.pt
-  confidence: 0.40
+  confidence: 0.35
   imgsz: 640
   device: cpu
   classes: [0, 1, 2, 3, 5, 7]
@@ -29,8 +29,8 @@ storage:
   retention_days: 30
 
 ppe:
-  model_path: models/best.pt
-  confidence: 0.40
+  model_path: models/best_v2.pt
+  confidence: 0.55
   imgsz: 640
   min_person_height: 120
   confirmation_n: 5
@@ -38,7 +38,7 @@ ppe:
 
 fire_smoke:
   model_path: models/fire_smoke.pt
-  confidence: 0.50
+  confidence: 0.25
   imgsz: 640
   confirmation_n: 3
   confirmation_m: 5
@@ -52,8 +52,8 @@ fire_smoke:
 
 spill:
   enabled: true
-  model_path: models/spill_yolo26n-seg_new.pt
-  confidence: 0.50
+  model_path: models/spill_v2.pt
+  confidence: 0.35
   imgsz: 640
   confirmation_n: 3
   confirmation_m: 5
