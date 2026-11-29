@@ -13,3 +13,5 @@ runs/
 .env
 .ipynb_checkpoints/
 /events/
+
+/tests/
