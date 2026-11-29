@@ -10,11 +10,14 @@ import psutil
 
 class Benchmark:
     def __init__(self):
+        self.process = psutil.Process()
+        self.reset()
+
+    def reset(self):
         self.rows = []
         self.resources = []
         self.count = 0
         self.model_ms = dict(preprocess=0.0, inference=0.0, postprocess=0.0)
-        self.process = psutil.Process()
         psutil.cpu_percent()
 
     def start(self):

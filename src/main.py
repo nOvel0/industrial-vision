@@ -1,9 +1,12 @@
+from __future__ import annotations
+
 import logging
 import time
 from pathlib import Path
 from collections import deque
 from queue import Empty
 from threading import Thread
+from typing import TYPE_CHECKING
 
 import yaml
 import cv2
@@ -27,23 +30,33 @@ from src.inference.spill_detector import SpillDetector
 from src.api import app as api
 from src.monitoring.benchmark import benchmark
 
+if TYPE_CHECKING:
+    from src.gui import VideoWindow
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-WINDOW_NAME = "Industrial Vision"
 
 logger = logging.getLogger(__name__)
 camera_logger = logging.getLogger("camera_errors")
 monitor_logger = logging.getLogger("system_monitoring")
 
-def main() -> None:
-    setup_logging(PROJECT_ROOT / "logs")
 
+def load_config() -> dict:
     config_path = PROJECT_ROOT / "configs" / "configuration.yaml"
-
     with open(config_path, encoding="utf-8") as file:
-        config = yaml.safe_load(file)
+        return yaml.safe_load(file)
+
+
+def run_pipeline(
+    config: dict,
+    window: VideoWindow | None = None,
+    *,
+    max_frames: int | None = None,
+) -> None:
+    setup_logging(PROJECT_ROOT / "logs")
+    benchmark.reset()
+    benchmark_path = PROJECT_ROOT / "runs/benchmark/pipeline.json"
 
     camera_config = config["camera"]
-    source = camera_config["source"]
     reconnect_sec = float(camera_config.get("reconnect_sec", 2))
 
     if reconnect_sec <= 0:
@@ -54,13 +67,6 @@ def main() -> None:
 
     if len(zone_polygon) < 3:
         raise ValueError("Для зоны необходимо минимум три точки")
-
-    # Относительный путь к видео считаем от корня проекта.
-    if isinstance(source, str) and "://" not in source:
-        source_path = Path(source)
-        if not source_path.is_absolute():
-            source_path = PROJECT_ROOT / source_path
-        source = str(source_path)
 
     model_config = config["models"]
     inference_interval = model_config.get("inference_interval", 1)
@@ -94,12 +100,8 @@ def main() -> None:
         cooldown_sec=float(event_config["cooldown_sec"]),
     )
 
-    video = VideoSource(source)
     fps_meter = FPSMeter()
 
-    connected = False
-    retry_at = 0.0
-    camera_lost = False
     frames_until_inference = 0
     last_frame_size = None
 
@@ -214,6 +216,18 @@ def main() -> None:
         "polygon": zone_polygon,
     }
 
+    request = window.request if window is not None else None
+    source = request.source if request is not None else camera_config["source"]
+    if isinstance(source, str) and "://" not in source:
+        source = str(PROJECT_ROOT / source)
+    video = VideoSource(source)
+    connected = False
+    retry_at = 0.0
+    camera_lost = False
+    finished = False
+    if request is not None:
+        request.message = "Открываем видео…"
+
     server = uvicorn.Server(
         uvicorn.Config(
             api.app,
@@ -230,9 +244,19 @@ def main() -> None:
     logger.info("Запуск камеры %s", camera_config["id"])
 
     try:
-        cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
         last_fps_log = time.perf_counter()
-        while True:
+        while window is None or not window.stop.is_set():
+            if window is not None and (new_request := window.request) is not request:
+                video.close()
+                benchmark.save(benchmark_path)
+                benchmark.reset()
+
+                request = new_request
+                video = VideoSource(request.source)
+                connected = camera_lost = finished = False
+                retry_at = 0.0
+                api.state.update(camera="connecting", fps=0.0)
+
             try:
                 while True:
                     command, payload = api.commands.get_nowait()
@@ -261,15 +285,23 @@ def main() -> None:
             except Empty:
                 pass
 
+            if window is not None and finished:
+                window.stop.wait(0.05)
+                continue
+
             if not connected:
                 if time.perf_counter() >= retry_at:
                     try:
                         video.open()
                     except RuntimeError as error:
                         camera_logger.error("%s", error)
-                        
                         api.state["camera"] = "disconnected"
                         api.state["fps"] = 0.0
+                        if request is not None:
+                            request.message = (
+                                "Не удалось открыть видео. Повторная попытка…" if video.is_file
+                                else "Источник недоступен. Повторное подключение…"
+                            )
 
                         if not camera_lost:
                             event_engine.emit({
@@ -293,12 +325,15 @@ def main() -> None:
                         spill_history.clear()
                         last_spill_event = None
                         frames_until_inference = 0
+                        last_frame_size = None
                         fps_meter.reset()
                         last_fps_log = time.perf_counter()
 
                 if not connected:
-                    if cv2.waitKey(50) & 0xFF in (ord("q"), 27):
-                        break
+                    if window is not None:
+                        window.stop.wait(0.05)
+                    else:
+                        time.sleep(0.05)
                     continue
 
             benchmark.start()
@@ -310,6 +345,8 @@ def main() -> None:
                 camera_logger.error("Видеопоток потерян: %s", error)
                 api.state["camera"] = "disconnected"
                 api.state["fps"] = 0.0
+                if request is not None:
+                    request.message = "Источник недоступен. Повторное подключение…"
 
                 if not camera_lost:
                     event_engine.emit({
@@ -327,7 +364,19 @@ def main() -> None:
 
             if frame is None:
                 logger.info("Чтение видеофайла завершено: конец файла или ошибка декодирования")
-                break
+                if request is None:
+                    break
+
+                request.message = (
+                    "Видео завершилось" if request.frame is not None
+                    else "Не удалось прочитать видео"
+                )
+                video.close()
+                api.state.update(camera="disconnected", fps=0.0)
+                benchmark.save(benchmark_path)
+                benchmark.reset()
+                finished = True
+                continue
 
             api.state["camera"] = "connected"
 
@@ -605,16 +654,13 @@ def main() -> None:
                 2,
             )
 
-            cv2.imshow(WINDOW_NAME, frame)
-
-            key = cv2.waitKey(1)
-
-            if key != -1:
-                logger.info("Нажата клавиша: %d", key)
+            if request is not None:
+                request.frame = frame
+                request.message = ""
 
             benchmark.finish(capture_ms, post_ms, event_ms)
 
-            if (key & 0xFF) in (ord("q"), 27):
+            if max_frames is not None and benchmark.count >= max_frames:
                 break
 
     except KeyboardInterrupt:
@@ -623,9 +669,16 @@ def main() -> None:
         server.should_exit = True
         api_thread.join(timeout=2)
         video.close()
-        cv2.destroyAllWindows()
-        benchmark.save(PROJECT_ROOT / "runs/benchmark/pipeline.json")
+        benchmark.save(benchmark_path)
         logger.info("Ресурсы освобождены")
+
+
+def main() -> None:
+    from src.gui import VideoWindow
+
+    config = load_config()
+    window = VideoWindow(config["camera"]["source"], PROJECT_ROOT / "data")
+    window.run(lambda: run_pipeline(config, window))
 
 
 if __name__ == "__main__":
