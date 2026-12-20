@@ -1,6 +1,6 @@
 camera:
   id: cam_01
-  source: data/test1.mp4
+  source: 0
   reconnect_sec: 2
 
 models:
@@ -38,10 +38,13 @@ ppe:
 
 fire_smoke:
   model_path: models/fire_smoke.pt
-  confidence: 0.25
+  confidence: 0.35
+  smoke_confidence: 0.30
   imgsz: 640
   confirmation_n: 3
   confirmation_m: 5
+  smoke_confirmation_n: 6
+  smoke_confirmation_m: 8
   cooldown_sec: 10
   # Зона поиска дыма и огня. null — весь кадр.
   polygon:

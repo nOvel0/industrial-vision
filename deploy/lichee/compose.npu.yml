@@ -1,0 +1,8 @@
+services:
+  vision:
+    devices:
+      - /dev/vha0:/dev/vha0
+    group_add:
+      - "${VHA_GID:-0}"
+    environment:
+      LD_LIBRARY_PATH: /app/models/npu/lib

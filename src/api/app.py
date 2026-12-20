@@ -28,6 +28,7 @@ class Thresholds(BaseModel):
     detector: float = Field(gt=0, le=1)
     ppe: float = Field(gt=0, le=1)
     fire_smoke: float = Field(gt=0, le=1)
+    smoke: float | None = Field(default=None, gt=0, le=1)
 
 
 Coordinate = Annotated[float, Field(ge=0, le=1)]
@@ -87,7 +88,7 @@ def event_by_id(event_id: UUID):
 
 @app.post("/config/thresholds", status_code=202)
 def update_thresholds(payload: Thresholds):
-    values = payload.model_dump()
+    values = payload.model_dump(exclude_none=True)
 
     commands.put(("thresholds", values))
 

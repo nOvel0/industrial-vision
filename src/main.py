@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import zlib
 import logging
 import time
 from pathlib import Path
@@ -8,12 +10,12 @@ from queue import Empty
 from threading import Thread
 from typing import TYPE_CHECKING
 
-import yaml
 import cv2
 import numpy as np
 import uvicorn
 
 from src.capture.video_capture import VideoSource
+from src.config import PROJECT_ROOT, load_config
 from src.monitoring.fps import FPSMeter
 from src.inference.detector import Detector
 from src.inference.visualization import draw_detections, draw_zone
@@ -27,35 +29,34 @@ from src.events.fire_smoke_events import FireSmokeEventEngine
 from src.events.engine import EventEngine
 from src.storage.event_store import EventStore
 from src.monitoring.logging_setup import setup_logging
-from src.inference.spill_detector import SpillDetector
+from src.inference.spill_detector import SpillDetector, SpillSchedule
 from src.api import app as api
 from src.monitoring.benchmark import benchmark
 
 if TYPE_CHECKING:
+    from src.api.preview import BrowserPreview
     from src.gui import VideoWindow
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+    from src.inference.lichee_npu import LicheeModel
 
 logger = logging.getLogger(__name__)
 camera_logger = logging.getLogger("camera_errors")
 monitor_logger = logging.getLogger("system_monitoring")
 
 
-def load_config() -> dict:
-    config_path = PROJECT_ROOT / "configs" / "configuration.yaml"
-    with open(config_path, encoding="utf-8") as file:
-        return yaml.safe_load(file)
-
-
 def run_pipeline(
     config: dict,
-    window: VideoWindow | None = None,
+    window: VideoWindow | BrowserPreview | None = None,
     *,
     max_frames: int | None = None,
+    fire_npu_weights: Path | None = None,
+    npu_models: dict[str, LicheeModel] | None = None,
+    api_port: int = 8000,
+    adaptive_spill: bool = False,
+    report_path: Path | None = None,
 ) -> None:
     setup_logging(PROJECT_ROOT / "logs")
     benchmark.reset()
-    benchmark_path = PROJECT_ROOT / "runs/benchmark/pipeline.json"
+    benchmark_path = report_path or PROJECT_ROOT / "runs/benchmark/pipeline.json"
 
     camera_config = config["camera"]
     reconnect_sec = float(camera_config.get("reconnect_sec", 2))
@@ -79,7 +80,7 @@ def run_pipeline(
         model_path = PROJECT_ROOT / model_path
 
     try:
-        detector = Detector(
+        detector = npu_models["detector"] if npu_models is not None else Detector(
             model_path=model_path,
             confidence=float(model_config["confidence"]),
             imgsz=int(model_config["imgsz"]),
@@ -113,7 +114,7 @@ def run_pipeline(
     if not ppe_model_path.is_absolute():
         ppe_model_path = PROJECT_ROOT / ppe_model_path
 
-    ppe_detector = Detector(
+    ppe_detector = npu_models["ppe"] if npu_models is not None else Detector(
         model_path=ppe_model_path,
         confidence=float(ppe_config["confidence"]),
         imgsz=int(ppe_config["imgsz"]),
@@ -134,6 +135,11 @@ def run_pipeline(
     ppe_state = PPEState()
 
     fire_config = config["fire_smoke"]
+    fire_confidence = float(fire_config["confidence"])
+    smoke_confidence = float(fire_config.get("smoke_confidence", fire_confidence))
+    if not (0 < fire_confidence <= 1 and 0 < smoke_confidence <= 1):
+        raise ValueError("Пороги дыма и огня должны быть в диапазоне (0, 1]")
+    fire_input_confidence = min(fire_confidence, smoke_confidence)
     fire_polygon = fire_config.get("polygon")
 
     if fire_polygon is not None and (
@@ -155,22 +161,39 @@ def run_pipeline(
     if not fire_model_path.is_absolute():
         fire_model_path = PROJECT_ROOT / fire_model_path
 
-    fire_detector = Detector(
-        model_path=fire_model_path,
-        confidence=float(fire_config["confidence"]),
-        imgsz=int(fire_config["imgsz"]),
-        device=str(model_config["device"]),
-        classes=[0, 1],
-    )
+    if npu_models is not None:
+        fire_detector = npu_models["fire_smoke"]
+        fire_detector.confidence = fire_input_confidence
+        fire_names = fire_detector.names
+        logger.info("Загружены четыре модели TH1520. Трекинг и постобработка выполняются на CPU.")
+    elif fire_npu_weights is None:
+        fire_detector = Detector(
+            model_path=fire_model_path,
+            confidence=fire_input_confidence,
+            imgsz=int(fire_config["imgsz"]),
+            device=str(model_config["device"]),
+            classes=[0, 1],
+        )
+        fire_names = fire_detector.model.names
+    else:
+        from src.inference.lichee_fire import SIZE, LicheeFireDetector
+
+        if int(fire_config["imgsz"]) != SIZE:
+            raise ValueError(f"NPU smoke/fire input must be {SIZE} pixels")
+        fire_detector = LicheeFireDetector(fire_npu_weights, fire_input_confidence)
+        fire_names = fire_detector.names
+        logger.info("Модель дыма и огня загружена на NPU TH1520: %s", fire_npu_weights)
 
     logger.info(
         "Классы модели дыма и огня: %s",
-        fire_detector.model.names,
+        fire_names,
     )
 
     fire_events = FireSmokeEventEngine(
         n=int(fire_config["confirmation_n"]),
         m=int(fire_config["confirmation_m"]),
+        smoke_n=int(fire_config.get("smoke_confirmation_n", fire_config["confirmation_n"])),
+        smoke_m=int(fire_config.get("smoke_confirmation_m", fire_config["confirmation_m"])),
         cooldown_sec=float(fire_config["cooldown_sec"]),
     )
 
@@ -195,11 +218,13 @@ def run_pipeline(
             imgsz=int(spill_config.get("imgsz", 640)),
             device=str(model_config["device"]),
             polygon=spill_config.get("polygon"),
+            npu_model=None if npu_models is None else npu_models["spill"],
         )
 
     spill_history = deque(
         maxlen=int(spill_config["confirmation_m"])
     )
+    spill_schedule = SpillSchedule(adaptive_spill)
     last_spill_event = None
 
     api.storage_root = storage_path
@@ -212,7 +237,8 @@ def run_pipeline(
         "thresholds": {
             "detector": detector.confidence,
             "ppe": ppe_detector.confidence,
-            "fire_smoke": fire_detector.confidence,
+            "fire_smoke": fire_confidence,
+            "smoke": smoke_confidence,
         },
         "zone_id": zone_id,
         "polygon": zone_polygon,
@@ -234,7 +260,7 @@ def run_pipeline(
         uvicorn.Config(
             api.app,
             host="127.0.0.1",
-            port=8000,
+            port=api_port,
             log_config=None,
             access_log=False,
         )
@@ -266,14 +292,16 @@ def run_pipeline(
                     if command == "thresholds":
                         detector.confidence = payload["detector"]
                         ppe_detector.confidence = payload["ppe"]
-                        fire_detector.confidence = payload["fire_smoke"]
+                        fire_confidence = payload["fire_smoke"]
+                        smoke_confidence = payload.get("smoke", fire_confidence)
+                        fire_detector.confidence = min(fire_confidence, smoke_confidence)
 
                         zone_events.reset()
                         ppe_events.reset()
                         ppe_state.reset()
                         fire_events.reset()
 
-                        api.state["thresholds"] = payload
+                        api.state["thresholds"] = {**payload, "smoke": smoke_confidence}
                         frames_until_inference = 0
 
                     elif command == "zone":
@@ -330,6 +358,17 @@ def run_pipeline(
                         last_spill_event = None
                         frames_until_inference = 0
                         last_frame_size = None
+                        if report_path:
+                            benchmark.context = {
+                                "source": str(video.source), "adaptive_spill": adaptive_spill,
+                                "backends": {k: m.backend for k, m in npu_models.items()} if npu_models else {},
+                                "interval": inference_interval, "video_fps": video.cap.get(cv2.CAP_PROP_FPS),
+                            }
+                            mode = getattr((npu_models or {}).get("detector"), "parts_mode", None)
+                            if mode:
+                                benchmark.context.update(parts=mode, parts_loaded={
+                                    k: sorted(m.parts.sessions) for k, m in npu_models.items() if m.parts
+                                })
                         fps_meter.reset()
                         last_fps_log = time.perf_counter()
 
@@ -402,6 +441,8 @@ def run_pipeline(
             if frames_until_inference == 0 or (height, width) != last_frame_size:
                 if (height, width) != last_frame_size:
                     ppe_state.reset()
+                    if adaptive_spill:
+                        spill_history.clear()
                 frames_until_inference = inference_interval - 1
                 last_frame_size = (height, width)
                 evidence_frame = frame.copy()
@@ -410,6 +451,10 @@ def run_pipeline(
 
                 try:
                     detections = tracker.update(frame)
+                    if npu_models is not None:
+                        benchmark.tracking_ms = max(
+                            0.0, (time.perf_counter() - inference_started) * 1000 - sum(benchmark.model_ms.values())
+                        )
                     fire_polygon_px = None
 
                     if fire_polygon is None:
@@ -440,12 +485,17 @@ def run_pipeline(
                             if point_in_polygon(center, fire_polygon_px):
                                 fire_detections.append(detection)
 
-                    if spill_detector is not None:
+                    check_spill = spill_detector is not None and spill_schedule.due(spill_history)
+                    if check_spill:
                         spill_mask, spill_confidence = spill_detector.predict(frame)
-                    else:
+                    elif spill_detector is None:
                         spill_mask = np.zeros(frame.shape[:2], dtype=np.uint8)
                         spill_confidence = None
+                    else:
+                        # The previous mask is empty. No new observation on this cycle.
+                        spill_confidence = None
                     equipment = []
+                    ppe_crops = 0
 
                     for person in detections:
                         if person.class_name != "person" or person.track_id is None:
@@ -470,6 +520,7 @@ def run_pipeline(
                             continue
 
                         items = ppe_detector.predict(crop)
+                        ppe_crops += 1
 
                         # Возвращаем координаты рамок в систему полного кадра.
                         for item in items:
@@ -491,7 +542,8 @@ def run_pipeline(
                 event_started = time.perf_counter()
 
                 spill_present = spill_confidence is not None
-                spill_history.append(spill_present)
+                if check_spill:
+                    spill_history.append(spill_present)
 
                 now = time.perf_counter()
 
@@ -505,7 +557,8 @@ def run_pipeline(
                     or now - last_spill_event >= float(spill_config["cooldown_sec"])
                 )
 
-                if spill_present and spill_confirmed and spill_cooldown_finished:
+                emit_spill = spill_present and spill_confirmed and spill_cooldown_finished
+                if emit_spill:
                     x, y, box_width, box_height = cv2.boundingRect(spill_mask)
 
                     event_engine.emit(
@@ -551,7 +604,17 @@ def run_pipeline(
                 pending_events = []
                 pending_events.extend(ppe_events.update(ppe_results))
                 pending_events.extend(zone_events.update(detections, polygon_px))
+                fire_detections = [
+                    obj for obj in fire_detections
+                    if obj.confidence > (smoke_confidence if obj.class_name == "smoke" else fire_confidence)
+                ]
+                fire_candidates = [obj.class_name for obj in fire_detections]
+                if report_path and benchmark.context.get("parts"):
+                    observed = [*detections, *fire_detections]
+                    observed.extend(item for r in ppe_results for item in (r["helmet"], r["vest"])
+                                    if item is not None)
                 pending_events.extend(fire_events.update(fire_detections))
+                fire_detections = fire_events.confirmed_detections
 
                 # Находим объект события по Track ID.
                 objects_by_id = {
@@ -573,6 +636,27 @@ def run_pipeline(
                     )
 
                 event_ms += (time.perf_counter() - event_started) * 1000
+                if report_path:
+                    benchmark.trace.append({
+                        "frame": benchmark.count + 1,
+                        "decision_ms": round((time.perf_counter() - benchmark.started) * 1000, 3),
+                        "elapsed_ms": round((time.perf_counter() - benchmark.origin) * 1000, 3),
+                        "tracks": [(obj.class_name, obj.track_id) for obj in detections],
+                        "ppe_crops": ppe_crops,
+                        "ppe": [(r["person"].track_id, r["has_helmet"], r["has_vest"]) for r in ppe_results],
+                        "fire_smoke": fire_candidates,
+                        "spill_checked": check_spill, "spill_score": spill_confidence,
+                        "spill_pixels": cv2.countNonZero(spill_mask) if check_spill else None,
+                        "events": (["spill_detected"] if emit_spill else []) +
+                                  [event["event_type"] for event in pending_events],
+                    })
+                    if benchmark.context.get("parts"):
+                        row = benchmark.trace[-1]
+                        row["boxes"] = [(d.class_name, float(d.confidence), int(d.x1), int(d.y1),
+                                         int(d.x2), int(d.y2)) for d in observed]
+                        row["mask_shape"] = spill_mask.shape
+                        row["mask_bits"] = (base64.b64encode(zlib.compress(np.packbits(spill_mask), 1)).decode()
+                                            if row["spill_pixels"] else "")
             else:
                 frames_until_inference -= 1
 

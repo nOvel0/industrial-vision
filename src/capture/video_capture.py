@@ -1,6 +1,7 @@
 """Получение кадров из видеофайла или камеры."""
 
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
@@ -8,6 +9,13 @@ import numpy as np
 
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class VideoRequest:
+    source: str | int
+    message: str
+    frame: np.ndarray | None = None
 
 
 class VideoSource:

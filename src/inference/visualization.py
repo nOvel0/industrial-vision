@@ -7,13 +7,24 @@ from src.inference.types import Detection
 from src.zones.geometry import bottom_center, point_in_polygon
 
 
+# OpenCV uses BGR.
+CLASS_COLORS = {
+    "person": (0, 255, 0),
+    "bicycle": (255, 255, 0),
+    "car": (255, 155, 40),
+    "motorcycle": (235, 80, 235),
+    "bus": (205, 95, 140),
+    "truck": (90, 225, 160),
+    "helmet": (255, 170, 170),
+    "vest": (20, 165, 255),
+    "smoke": (0, 255, 255),
+    "fire": (0, 0, 255),
+}
+
+
 def draw_detections(frame: np.ndarray, detections: list[Detection]) -> None:
     for detection in detections:
-        color = (
-            (0, 255, 0) # зеленый
-            if detection.class_name == "person"
-            else (0, 0, 255) # красный 
-        )
+        color = CLASS_COLORS.get(detection.class_name, (220, 220, 220))
 
         cv2.rectangle(
             frame,
@@ -44,6 +55,7 @@ def draw_detections(frame: np.ndarray, detections: list[Detection]) -> None:
             color,
             2,
         )
+
 
 def draw_zone(frame: np.ndarray, detections: list[Detection], polygon: list[tuple[int, int]]) -> None:
     contour = np.array(polygon, dtype=np.int32)

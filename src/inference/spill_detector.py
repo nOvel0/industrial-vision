@@ -10,6 +10,19 @@ from src.monitoring.benchmark import benchmark
 from src.zones.geometry import polygon_to_pixels
 
 
+class SpillSchedule:
+    """Reduce sampling only while the whole confirmation window is negative."""
+
+    def __init__(self, adaptive=False):
+        self.adaptive = adaptive
+        self.skipped = False
+
+    def due(self, history):
+        dry = len(history) == history.maxlen and not any(history)
+        self.skipped = self.adaptive and dry and not self.skipped
+        return not self.skipped
+
+
 class SpillDetector:
     def __init__(
         self,
@@ -18,6 +31,8 @@ class SpillDetector:
         imgsz: int,
         device: str,
         polygon: list[list[float]] | None,
+        *,
+        npu_model=None,
     ):
         if not model_path.is_file():
             raise FileNotFoundError(f"Файл весов разлива не найден: {model_path}")
@@ -29,8 +44,10 @@ class SpillDetector:
         ):
             raise ValueError("spill.polygon должен содержать минимум три точки [x, y] в диапазоне [0, 1]")
 
-        self.model = YOLO(str(model_path))
-        if self.model.task != "segment":
+        self.npu_model = npu_model
+        self.model = YOLO(str(model_path)) if npu_model is None else npu_model
+        is_segmenter = self.model.task == "segment" if npu_model is None else npu_model.mask_dim > 0
+        if not is_segmenter:
             raise ValueError("Для разлива нужна модель сегментации")
         self.classes = [class_id for class_id, name in self.model.names.items() if name == "spill"]
         if not self.classes:
@@ -58,22 +75,28 @@ class SpillDetector:
             cv2.fillPoly(zone_mask, [contour], 1)
             crop = cv2.bitwise_and(crop, crop, mask=zone_mask)
 
-        result = self.model.predict(
-            crop,
-            conf=self.confidence,
-            imgsz=self.imgsz,
-            device=self.device,
-            classes=self.classes,
-            retina_masks=True,
-            verbose=False,
-        )[0]
-        benchmark.record_model(result.speed)
-
         mask = np.zeros((height, width), dtype=np.uint8)
-        if result.masks is None or result.boxes is None:
-            return mask, None
+        if self.npu_model is not None:
+            rows, masks = self.npu_model.predict_arrays(crop)
+            if masks is None:
+                return mask, None
+            scores = rows[:, 4]
+        else:
+            result = self.model.predict(
+                crop,
+                conf=self.confidence,
+                imgsz=self.imgsz,
+                device=self.device,
+                classes=self.classes,
+                retina_masks=True,
+                verbose=False,
+            )[0]
+            benchmark.record_model(result.speed)
+            if result.masks is None or result.boxes is None:
+                return mask, None
+            masks = result.masks.data.cpu().numpy() > 0
+            scores = result.boxes.conf.cpu().numpy()
 
-        masks = result.masks.data.cpu().numpy() > 0
         if zone_mask is not None:
             masks &= zone_mask.astype(bool)
         visible = masks.any(axis=(1, 2))
@@ -83,5 +106,5 @@ class SpillDetector:
         # Переносим маски в координаты полного кадра.
         crop_height, crop_width = crop.shape[:2]
         mask[y:y + crop_height, x:x + crop_width] = masks.any(axis=0) * 255
-        confidence = float(result.boxes.conf.cpu().numpy()[visible].max())
+        confidence = float(scores[visible].max())
         return mask, confidence

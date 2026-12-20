@@ -3,7 +3,6 @@
 import logging
 import tkinter as tk
 from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Thread
 from tkinter import filedialog
@@ -11,6 +10,8 @@ from tkinter import filedialog
 import cv2
 import numpy as np
 from PIL import Image, ImageTk
+from src.capture.cameras import camera_indices
+from src.capture.video_capture import VideoRequest
 
 
 logger = logging.getLogger(__name__)
@@ -19,13 +20,6 @@ BACKGROUND = "#101317"
 TOOLBAR = "#1b2027"
 TEXT = "#f0f3f6"
 MUTED = "#b0b9c4"
-
-
-@dataclass
-class VideoRequest:
-    source: str | int
-    message: str
-    frame: np.ndarray | None = None
 
 
 class VideoWindow:
@@ -64,6 +58,24 @@ class VideoWindow:
             pady=7,
         )
         self.open_button.pack(side="left")
+        cameras = camera_indices()
+        self.camera_button = tk.Button(
+            self.toolbar, text="Открыть камеру", bg="#303946", fg=TEXT,
+            activebackground="#414d5d", activeforeground=TEXT,
+            relief="flat", borderwidth=0, padx=14, pady=7,
+        )
+        self.camera_button.pack(side="left", padx=(8, 0))
+        if not cameras:
+            self.camera_button.configure(text="Нет камеры", state="disabled", disabledforeground=MUTED)
+        elif len(cameras) == 1:
+            self.camera_button.configure(command=lambda: self.open_camera(cameras[0]))
+        else:
+            menu = tk.Menu(self.camera_button, tearoff=False)
+            for index in cameras:
+                menu.add_command(label=f"Камера {index}", command=lambda i=index: self.open_camera(i))
+            button = self.camera_button
+            button.configure(command=lambda: menu.tk_popup(
+                button.winfo_rootx(), button.winfo_rooty() + button.winfo_height()))
         self.fullscreen_button = tk.Button(
             self.toolbar,
             text="На весь экран",
@@ -144,6 +156,10 @@ class VideoWindow:
             self.data_dir = Path(source).parent
             self.request = VideoRequest(source, "Открываем видео…")
 
+    def open_camera(self, index: int) -> None:
+        if not self.error:
+            self.request = VideoRequest(index, "Открываем камеру…")
+
     def toggle_fullscreen(self, _event=None) -> None:
         if self.fullscreen:
             self.leave_fullscreen()
@@ -175,6 +191,7 @@ class VideoWindow:
 
         if self.error:
             self.open_button.configure(state="disabled")
+            self.camera_button.configure(state="disabled")
         label = f"{message} · {name}" if message and frame is not None else name
         if self.source_label.cget("text") != label:
             self.source_label.configure(text=label)

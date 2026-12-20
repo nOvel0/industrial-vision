@@ -1,0 +1,18 @@
+services:
+  vision:
+    image: industrial-vision-lichee:local
+    platform: linux/riscv64
+    build:
+      context: ../..
+      dockerfile: deploy/lichee/Dockerfile
+    network_mode: host
+    user: "${VISION_UID:-1000}:${VISION_GID:-1000}"
+    environment:
+      YOLO_CONFIG_DIR: /tmp/ultralytics
+    volumes:
+      - ../../configs:/app/configs:ro
+      - ../../models:/app/models:ro
+      - ../../data:/app/data:ro
+      - ../../runs:/app/runs
+      - ../../logs:/app/logs
+      - ../../events:/app/events

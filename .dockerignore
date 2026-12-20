@@ -1,0 +1,9 @@
+**
+!src/
+!src/**
+!scripts/
+!scripts/run_lichee.py
+!deploy/
+!deploy/lichee/
+!deploy/lichee/Dockerfile
+**/__pycache__

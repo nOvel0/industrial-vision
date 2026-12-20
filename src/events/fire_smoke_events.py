@@ -7,26 +7,33 @@ from src.inference.types import Detection
 
 
 class FireSmokeEventEngine:
-    def __init__(self, n: int, m: int, cooldown_sec: float):
+    def __init__(self, n: int, m: int, cooldown_sec: float, *,
+                 smoke_n: int | None = None, smoke_m: int | None = None):
         if not 1 <= n <= m:
             raise ValueError("Необходимо 1 <= n <= m")
+
+        smoke_n = n if smoke_n is None else smoke_n
+        smoke_m = m if smoke_m is None else smoke_m
+        if not 1 <= smoke_n <= smoke_m:
+            raise ValueError("Необходимо 1 <= smoke_n <= smoke_m")
 
         if cooldown_sec < 0:
             raise ValueError("cooldown_sec не может быть отрицательным")
 
-        self.n = n
-        self.m = m
+        self.required_hits = {"smoke": smoke_n, "fire": n}
         self.cooldown_sec = cooldown_sec
 
         self.history = {
-            "smoke": deque(maxlen=m),
+            "smoke": deque(maxlen=smoke_m),
             "fire": deque(maxlen=m),
         }
         self.last_event = {}
+        self.confirmed_detections: list[Detection] = []
 
     def update(self, detections: list[Detection]) -> list[dict]:
         now = time.perf_counter()
         events = []
+        self.confirmed_detections = []
 
         for class_name, window in self.history.items():
             objects = [
@@ -38,10 +45,9 @@ class FireSmokeEventEngine:
             detected = bool(objects)
             window.append(detected)
 
-            confirmed = (
-                len(window) == self.m
-                and sum(window) >= self.n
-            )
+            if not detected or len(window) < window.maxlen or sum(window) < self.required_hits[class_name]:
+                continue
+            self.confirmed_detections.extend(objects)
 
             previous = self.last_event.get(class_name)
             cooldown_finished = (
@@ -49,7 +55,7 @@ class FireSmokeEventEngine:
                 or now - previous >= self.cooldown_sec
             )
 
-            if detected and confirmed and cooldown_finished:
+            if cooldown_finished:
                 best = max(objects, key=lambda obj: obj.confidence)
 
                 events.append({
@@ -67,3 +73,4 @@ class FireSmokeEventEngine:
             window.clear()
 
         self.last_event.clear()
+        self.confirmed_detections.clear()

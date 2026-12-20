@@ -1,0 +1,15 @@
+FROM python:3.10-slim
+ENV PIP_NO_CACHE_DIR=1 PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# HHB pulls in OpenCV with a GUI by default. Install the headless variant explicitly.
+RUN pip install --no-compile "torch==2.5.1+cpu" --extra-index-url https://download.pytorch.org/whl/cpu
+RUN pip install --no-compile "hhb-tvm==3.2.3" "onnx==1.14.1" "protobuf==3.20.3" \
+      "opencv-python-headless<4.12" jsbeautifier onnxsim onnxruntime pandas "ppq==0.6.6" \
+      pyyaml scikit-build tflite tqdm \
+    && pip install --no-compile --no-deps "hhb==3.2.3"
+
+WORKDIR /work

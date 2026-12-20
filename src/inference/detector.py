@@ -49,10 +49,14 @@ class Detector:
             confidence,
         )
 
-    def predict(self, frame: np.ndarray) -> list[Detection]:
+    @property
+    def names(self) -> dict[int, str]:
+        return self.model.names
+
+    def predict_boxes(self, frame: np.ndarray, *, confidence: float | None = None) -> np.ndarray:
         result = self.model.predict(
             source=frame,
-            conf=self.confidence,
+            conf=self.confidence if confidence is None else confidence,
             imgsz=self.imgsz,
             device=self.device,
             classes=self.classes,
@@ -60,27 +64,12 @@ class Detector:
         )[0]
 
         benchmark.record_model(result.speed)
-
-        detections: list[Detection] = []
-
         if result.boxes is None:
-            return detections
+            return np.empty((0, 6), dtype=np.float32)
+        return result.boxes.data.cpu().numpy()
 
-        for box in result.boxes:
-            class_id = int(box.cls.item())
-            confidence = float(box.conf.item())
-            x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-
-            detections.append(
-                Detection(
-                    class_id=class_id,
-                    class_name=str(result.names[class_id]),
-                    confidence=confidence,
-                    x1=x1,
-                    y1=y1,
-                    x2=x2,
-                    y2=y2,
-                )
-            )
-
-        return detections
+    def predict(self, frame: np.ndarray) -> list[Detection]:
+        rows = self.predict_boxes(frame)
+        names = self.names
+        return [Detection(int(cls), str(names[int(cls)]), float(score), *map(int, (x1, y1, x2, y2)))
+                for x1, y1, x2, y2, score, cls in rows]
